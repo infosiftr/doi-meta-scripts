@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
@@ -50,9 +54,43 @@ type MetaBuild struct {
 
 	// this is used below for passing bits of data from jq into Go, and gets zero'd out before we write the final JSON 👀
 	BonusData *struct {
-		ShouldSign bool `json:"shouldSign"`
+		ArchSignKeys []struct {
+			Label string `json:"label"`
+			PEM   string `json:"pem"`
+		} `json:"archSignPublicKeys"`
 	} `json:"DELETE-ME,omitempty"`
 }
+
+// this gets passed to "jq" in order to generate a stream of objects to fill up the "MetaBuild" struct above from "sources.json" entries (so Go can process them further and eventually write them out to "builds.json")
+const jqQuery = `
+	include "system-config";
+	.[]
+	| (.arches | to_entries[]) as { key: $arch, value: $archMeta }
+	| .arches = { ($arch): $archMeta }
+	| {
+		build: {
+			sourceId,
+			arch: $arch,
+		},
+		source: .,
+	}
+	| .["DELETE-ME"] = {
+		archSignPublicKeys: (
+			build_arch_sign_public_keys // {}
+			| to_entries
+			| map(
+				{
+					label: .key,
+					pem: (
+						.value
+						| gsub("^[[:space:]]+|[[:space:]]+$"; "") # trim whitespace
+						| gsub("\n[[:space:]]+"; "\n") # strip extra tabs (these are in PEM format, but likely with funny indentation that'll throw off the parser)
+					),
+				}
+			)
+		),
+	}
+`
 
 var (
 	// keys are image/tag names, values are functions that return either *ocispec.Index or error
@@ -89,10 +127,6 @@ func resolveIndex(ctx context.Context, img string, diskCacheForSure bool) (*ocis
 		fmt.Fprintf(os.Stderr, "NOTE: lookup %s -> %s\n", img, strings.TrimPrefix(index.Annotations[ocispec.AnnotationRefName], refString))
 	}
 
-	// TODO if we determine, somehow, that we should be verifying a signature on this blob, this is where we should do so -- if we do decide we should be, and it fails, we should absolutely evict it from the cache and act like it was a 404
-
-	// TODO this might *also* be the appropriate place to generate a "prod" signature for the manifest, once we've verified the "staging" / "arch-specific" signature?  maybe that happens further down, especially since it needs to be recorded in the output JSON somewhere appropriate 🤔
-
 	if !diskCacheForSure {
 		// if we don't know we should cache this lookup for sure, the answer is whether it's a by-digest lookup :)
 		diskCacheForSure = (ref.Digest != "")
@@ -103,6 +137,17 @@ func resolveIndex(ctx context.Context, img string, diskCacheForSure bool) (*ocis
 			saveCache.Indexes[ref] = index
 		}
 		saveCacheMutex.Unlock()
+	}
+
+	// janky "deep copy" to avoid ever mutating the original index (and screwing up our cache / other arch lookups of the same image)
+	// we abuse the fact that we know Index has a sane JSON encoding *and* these objects are all ~small to round-trip through JSON for a simple deep copy that's 100% all-inclusive
+	var indexCopy ocispec.Index
+	if b, err := json.Marshal(index); err != nil {
+		return nil, err
+	} else if err := json.Unmarshal(b, &indexCopy); err != nil {
+		return nil, err
+	} else {
+		index = &indexCopy
 	}
 
 	return index, nil
@@ -117,13 +162,6 @@ func resolveArchIndex(ctx context.Context, img string, arch string, diskCacheFor
 		return index, nil
 	}
 
-	// janky little "deep copy" to avoid mutating the original index (and screwing up our cache / other arch lookups of the same image)
-	indexCopy := *index
-	indexCopy.Manifests = nil
-	indexCopy.Manifests = append(indexCopy.Manifests, index.Manifests...)
-	// TODO top-level *and* nested Annotations/URLs/Platform also? (we don't currently mutate any of those, so not critical)
-	index = &indexCopy
-
 	i := 0 // https://go.dev/wiki/SliceTricks#filter-in-place (used to delete references that don't belong to the selected architecture)
 	for _, m := range index.Manifests {
 		if m.Annotations[registry.AnnotationBashbrewArch] != arch {
@@ -133,9 +171,6 @@ func resolveArchIndex(ctx context.Context, img string, arch string, diskCacheFor
 		i++
 	}
 	index.Manifests = index.Manifests[:i] // https://go.dev/wiki/SliceTricks#filter-in-place
-
-	// TODO set an annotation on the index to specify whether or not we actually filtered anything (or whether it's safe to copy the original index as-is during arch-specific deploy instead of reconstructing it from all the parts); maybe a list of digests that were skipped/excluded?
-	// see matching TODO over in registry.SynthesizeIndex (which this needs to also respect/keep/supplement, if/when we implement it here)
 
 	if len(index.Manifests) == 0 {
 		return nil, nil
@@ -262,22 +297,7 @@ func main() {
 		} else if !fi.Mode().IsDir() {
 			panic("invalid BASHBREW_META_SCRIPTS: '" + metaScripts + "' (not a directory)")
 		}
-		jq := exec.Command("jq", "-L"+metaScripts, "--compact-output", `
-			include "system-config";
-			.[]
-			| (.arches | to_entries[]) as $arch
-			| .arches = { ($arch.key): $arch.value }
-			| {
-				build: {
-					sourceId,
-					arch: $arch.key,
-				},
-				source: .,
-			}
-			| .["DELETE-ME"] = {
-				shouldSign: build_should_sign,
-			}
-		`, sourcesJsonFile)
+		jq := exec.Command("jq", "-L"+metaScripts, "--compact-output", jqQuery, sourcesJsonFile)
 		jq.Stderr = os.Stderr
 
 		stdout, err := jq.StdoutPipe()
@@ -304,6 +324,7 @@ func main() {
 				// now we can just assume build.BonusData is valid to deref until we remove it right before we write the data back out 🤌
 			}
 
+			// the "source" field gets read in as a "json.RawMessage" so that it can be written verbatim (to be absolutely sure we don't accidentally modify it or have to parse too much of it just to make sure we write *all* of it back out), so we have to explicitly parse the bits of it we care about/need
 			var source MetaSource
 			if err := json.Unmarshal(build.Source, &source); err != nil {
 				panic(err)
@@ -364,6 +385,127 @@ func main() {
 				if err != nil {
 					panic(err)
 				}
+
+				// if we have any signatures on this build, we need to validate them (and throw out the image / treat it as 404 if the signature is invalid/wrong)
+				signatures, err := registry.CosignSignatures(ctx, build.Build.Resolved)
+				if err != nil {
+					panic(err)
+				}
+
+				// if we have no signatures and no keys to validate against, we're "valid" already (otherwise we have to dig deeper to know)
+				validSignatureState := len(signatures) == 0 && len(build.BonusData.ArchSignKeys) == 0
+
+				// if we have *any* signatures, we need to validate that every object in Manifests that we might *want* to sign has a corresponding entry
+				missingSignatures := false
+				if len(signatures) > 0 {
+				ManifestsHaveSignaturesLoop:
+					for _, manifest := range build.Build.Resolved.Manifests {
+						// TODO should this logic for whether/what to sign live in "system-config.jq" too?
+						if manifest.ArtifactType == registry.ArtifactTypeCosignSignature {
+							// we don't sign signatures 😂
+							continue ManifestsHaveSignaturesLoop
+						}
+						if manifest.Annotations[registry.AnnotationBuildkitReferenceType] == registry.AnnotationBuildkitReferenceTypeAttestation {
+							// we don't (currently) sign BuildKit's attestations
+							continue ManifestsHaveSignaturesLoop
+						}
+
+						for _, signature := range signatures {
+							if signature.ManifestDigest != manifest.Digest {
+								// signature is not a match for manifest, keep looking
+								continue
+							}
+
+							if desc := signature.Descriptor; desc != nil {
+								// if our signed payload specifies a descriptor, we should validate at least MediaType, Digest, and Size are a valid match
+								if desc.MediaType != manifest.MediaType || desc.Digest != manifest.Digest || desc.Size != manifest.Size {
+									// signature is not a match for manifest, keep looking
+									continue
+								}
+							}
+
+							// we found a signature that matches this manifest, move on to checking the next manifest
+							continue ManifestsHaveSignaturesLoop
+						}
+
+						// TODO print out a warning that we have signatures, but we're missing a signature for "manifest"
+						missingSignatures = true
+						validSignatureState = false
+						break ManifestsHaveSignaturesLoop
+					}
+				}
+
+				if !missingSignatures {
+				ArchSignKeysLoop:
+					for _, key := range build.BonusData.ArchSignKeys {
+						if key.PEM == "" {
+							// unsigned is fine!
+							if len(signatures) == 0 {
+								// we have no signatures, all is well
+								validSignatureState = true
+								break ArchSignKeysLoop
+							} else {
+								// we have signatures that need to be verified, keep looking
+								continue ArchSignKeysLoop
+							}
+						}
+						if len(signatures) == 0 {
+							// we don't have any signatures, so this key can't possibly be valid 😶
+							continue ArchSignKeysLoop
+							// (but we continue instead of break because a later key might be the explicitly empty "unsigned is fine" case above)
+						}
+
+						// TODO consider cache for parsing pubkeys because they're going to have a lot of overlap (but with mutexes because this all happens heavily in parallel) -- in prod, we'll probably have like 4-5 unique pubkeys total across all ~7000 images
+						pubKeyBlock, _ := pem.Decode([]byte(key.PEM))
+						if pubKeyBlock == nil || pubKeyBlock.Type != "PUBLIC KEY" {
+							panic("invalid public key in config:\n\n" + key.PEM)
+						}
+						pubKeyX509, err := x509.ParsePKIXPublicKey(pubKeyBlock.Bytes)
+						if err != nil {
+							panic("invalid public key in config: " + err.Error() + "\n\n" + key.PEM)
+						}
+						pubKey, ok := pubKeyX509.(*ecdsa.PublicKey)
+						if !ok {
+							panic("public key in config valid, but not ecdsa:\n\n" + key.PEM)
+						}
+						if pubKey.Params().Name != "P-256" {
+							panic("public key not P-256 curve:\n\n" + key.PEM)
+						}
+
+						for _, signature := range signatures {
+							if signature.Digest.Algorithm() != "sha256" {
+								panic("signed payload not sha256: " + signature.Digest)
+							}
+							digest, err := hex.DecodeString(signature.Digest.Encoded())
+							if err != nil {
+								panic("invalid signature digest, somehow: " + err.Error())
+							}
+							// https://github.com/sigstore/sigstore/blob/a9d80542815fe834b51b17c6291feb61864f2ffb/pkg/signature/ecdsa.go#L171
+							if !ecdsa.VerifyASN1(pubKey, digest, signature.Signature) {
+								// this key's not the one! (TODO should we print a debug log here?)
+								continue ArchSignKeysLoop
+							}
+
+							// we're only valid if *all* signatures are valid (and signed by the same key), so we have to keep looping
+						}
+
+						// record verification here (TODO explicitly delete these annotations outside this loop)
+						build.Build.Resolved.Annotations[registry.AnnotationBashbrewSignedByLabel] = key.Label
+						build.Build.Resolved.Annotations[registry.AnnotationBashbrewSignedByPEM] = key.PEM
+						// TODO record at least key.Label somewhere useful here (maybe also key.PEM?)
+						validSignatureState = true
+						break ArchSignKeysLoop
+					}
+				}
+
+				if !validSignatureState {
+					// if we have signatures but they aren't valid (or aren't complete), this build is completely dead to us
+					build.Build.Resolved = nil
+					// TODO we also need to clear the "lookup" cache as if this one never was looked up or we'll just ignore this image forever in a tight loop
+				} else {
+					// TODO if we have validSignatureState, this is the appropriate place to generate some fresh new "production key" signatures for the "Raw" payloads we just verified
+				}
+				// TODO now that I have this all mostly written and working, I realize it could actually be a fully separate process that surgically filters/hacks up builds.json (and cache-builds.json) but I need to figure out how I'm going to actually push/share the prod signatures
 
 				build.BonusData = nil
 				json, err := json.Marshal(&build)
